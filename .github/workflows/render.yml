@@ -1,0 +1,72 @@
+name: Render
+on:
+  workflow_dispatch:
+    inputs:
+      frames:
+        description: "20 = test, 3240 = full video"
+        default: "20"
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        part: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    steps:
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1-mesa-dri libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon-x11-0 libsm6
+          curl -fLO https://download.blender.org/release/Blender4.5/blender-4.5.17-linux-x64.tar.xz
+          mkdir blender
+          tar -xf blender-4.5.17-linux-x64.tar.xz -C blender --strip-components=1
+
+      - name: Get scene
+        run: curl -fLO https://github.com/${{ github.repository }}/releases/download/files/scene.blend
+
+      - name: Render
+        run: |
+          N=${{ inputs.frames }}
+          PER=$(( (N + 19) / 20 ))
+          S=$(( ${{ matrix.part }} * PER + 1 ))
+          E=$(( S + PER - 1 ))
+          if [ $E -gt $N ]; then E=$N; fi
+          mkdir out
+          if [ $S -gt $N ]; then exit 0; fi
+          xvfb-run -a -s "-screen 0 1920x1920x24" ./blender/blender -b scene.blend -noaudio -o "$PWD/out/frame_####" -F PNG -s $S -e $E -a
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frames-${{ matrix.part }}
+          path: out/
+          if-no-files-found: warn
+
+  video:
+    needs: render
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          path: frames
+          merge-multiple: true
+
+      - name: Make MP4
+        run: |
+          COUNT=$(find frames -name 'frame_*.png' | wc -l)
+          if [ "$COUNT" -ne "${{ inputs.frames }}" ]; then
+            echo "Expected ${{ inputs.frames }} frames, got $COUNT"
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -framerate 24 -start_number 1 -i frames/frame_%04d.png -c:v libx264 -crf 18 -pix_fmt yuv420p video.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: video.mp4
