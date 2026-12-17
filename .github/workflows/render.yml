@@ -20,9 +20,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb libgl1-mesa-dri libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon-x11-0 libsm6
-          curl -fLO --retry 10 --retry-delay 20 --retry-all-errors https://download.blender.org/release/Blender4.5/blender-4.5.17-linux-x64.tar.xz
+          F=blender-4.5.17-linux-x64.tar.xz
+          ok=
+          for U in \
+            https://mirrors.dotsrc.org/blender/blender-release/Blender4.5 \
+            https://mirror.clarkson.edu/blender/release/Blender4.5 \
+            https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5 \
+            https://plug-mirror.rcac.purdue.edu/blender/release/Blender4.5 \
+            https://download.blender.org/release/Blender4.5
+          do
+            echo "Trying $U"
+            if curl -fL --connect-timeout 20 --max-time 600 --retry 2 -o $F "$U/$F" && xz -t $F; then ok=1; break; fi
+          done
+          [ -n "$ok" ] || { echo "All mirrors failed"; exit 1; }
           mkdir blender
-          tar -xf blender-4.5.17-linux-x64.tar.xz -C blender --strip-components=1
+          tar -xf $F -C blender --strip-components=1
 
       - name: Get scene
         run: curl -fLO --retry 10 --retry-delay 20 --retry-all-errors https://github.com/${{ github.repository }}/releases/download/files/scene.blend
