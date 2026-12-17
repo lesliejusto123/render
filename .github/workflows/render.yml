@@ -20,12 +20,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb libgl1-mesa-dri libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon-x11-0 libsm6
-          curl -fLO https://download.blender.org/release/Blender4.5/blender-4.5.17-linux-x64.tar.xz
+          curl -fLO --retry 10 --retry-delay 20 --retry-all-errors https://download.blender.org/release/Blender4.5/blender-4.5.17-linux-x64.tar.xz
           mkdir blender
           tar -xf blender-4.5.17-linux-x64.tar.xz -C blender --strip-components=1
 
       - name: Get scene
-        run: curl -fLO https://github.com/${{ github.repository }}/releases/download/files/scene.blend
+        run: curl -fLO --retry 10 --retry-delay 20 --retry-all-errors https://github.com/${{ github.repository }}/releases/download/files/scene.blend
 
       - name: Render
         run: |
