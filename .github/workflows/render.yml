@@ -1,84 +1,239 @@
 name: Render
+
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Render mode (benchmark renders frame_list in one job; chunk renders ranges in parts of up to 81 frames)"
+        required: true
+        type: choice
+        options:
+          - benchmark
+          - chunk
+        default: chunk
+      start_frame:
+        description: "First frame (chunk mode, used when ranges is empty)"
+        required: true
+        default: "1"
       frames:
-        description: "20 = test, 3240 = full video"
-        default: "20"
+        description: "Total frames to render in chunk mode when ranges is empty (3240 for the full video)"
+        required: true
+        default: "3240"
+      samples:
+        description: "Cycles samples (scene is EEVEE Next, this only sets cycles.samples)"
+        required: true
+        default: "16"
+      ranges:
+        description: "Comma-separated exact ranges for chunk mode (v25 full render default: 1-3240 = 3240 frames; leave empty to use start_frame+frames)"
+        required: false
+        default: "1-3240"
+      frame_list:
+        description: "Comma-separated exact frames (benchmark mode)"
+        required: false
+        default: "1,428,620,850,1200,1660,2000,2400,2650,2876,3050,3240"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  render:
+  benchmark:
+    if: inputs.mode == 'benchmark'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        part: [0]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender system libraries
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libx11-6 libxext6 libxi6 libxrandr2 libxcursor1 libxinerama1 libxxf86vm1 libxfixes3 libxrender1 libsm6 libice6 libxcb1
+      - name: Install Blender
+        run: |
+          for mirror in https://download.blender.org/release/Blender4.5 https://mirrors.tuna.tsinghua.edu.cn/blender/release/Blender4.5 https://mirrors.hust.edu.cn/blender/release/Blender4.5; do
+            curl -fL -o blender.tar.xz "$mirror/blender-4.5.17-linux-x64.tar.xz" && break
+          done
+          mkdir -p blender
+          tar -xJf blender.tar.xz -C blender --strip-components=1
+      - name: Get scene
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v25 --repo lesliejusto123/useless-hero-render --pattern scene_fixed_v25.blend --output scene_fixed_v25.blend
+          sha256sum scene_fixed_v25.blend
+      - name: Scene settings readback
+        run: |
+          ./blender/blender -b scene_fixed_v25.blend --python-expr "import bpy; sc=bpy.context.scene; print('READBACK', sc.render.engine, sc.frame_start, sc.frame_end, sc.render.fps, sc.render.resolution_x, sc.render.resolution_y, sc.camera.name if sc.camera else None)" || true
+      - name: Render benchmark frames
+        env:
+          SAMPLES: ${{ inputs.samples }}
+          FRAME_LIST: ${{ inputs.frame_list }}
+        run: |
+          cat > render_benchmark.py <<'PY'
+          import bpy, os
+          sc = bpy.context.scene
+          sc.cycles.samples = int(os.environ["SAMPLES"])
+          os.makedirs("benchmark", exist_ok=True)
+          for token in os.environ["FRAME_LIST"].split(","):
+              token = token.strip()
+              if not token:
+                  continue
+              frame = int(token)
+              sc.frame_set(frame)
+              sc.render.filepath = os.path.abspath(f"benchmark/frame_{frame:04d}.png")
+              bpy.ops.render.render(write_still=True)
+          PY
+          ./blender/blender -b scene_fixed_v25.blend --python render_benchmark.py
+      - name: Upload benchmark frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-part-${{ matrix.part }}
+          path: benchmark/
+          if-no-files-found: error
+          retention-days: 7
+  prep:
+    if: inputs.mode == 'chunk'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+    steps:
+      - name: Build chunk matrix from ranges
+        id: build
+        env:
+          RANGES: ${{ inputs.ranges }}
+          START_FRAME: ${{ inputs.start_frame }}
+          FRAMES: ${{ inputs.frames }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          ranges_str = os.environ.get("RANGES", "").strip()
+          parsed = []
+          if ranges_str:
+              for token in ranges_str.split(","):
+                  token = token.strip()
+                  if not token:
+                      continue
+                  if "-" not in token:
+                      raise SystemExit(f"Invalid range (expected START-END): {token}")
+                  a, b = token.split("-", 1)
+                  start, end = int(a), int(b)
+                  if end < start:
+                      raise SystemExit(f"Invalid range (end < start): {token}")
+                  parsed.append((start, end))
+          else:
+              start = int(os.environ["START_FRAME"])
+              parsed.append((start, start + int(os.environ["FRAMES"]) - 1))
+          parsed.sort()
+          merged = []
+          for start, end in parsed:
+              if merged and start <= merged[-1][1] + 1:
+                  merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+              else:
+                  merged.append((start, end))
+          include = []
+          part = 0
+          total = 0
+          for start, end in merged:
+              total += end - start + 1
+              cur = start
+              while cur <= end:
+                  chunk_end = min(cur + 80, end)
+                  include.append({"part": part, "start": cur, "end": chunk_end})
+                  part += 1
+                  cur = chunk_end + 1
+          print(f"Ranges: {merged}")
+          print(f"Total frames: {total}")
+          print(f"Chunks: {len(include)}")
+          for item in include:
+              print(item)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("matrix=" + json.dumps({"include": include}) + "\n")
+          PY
+  chunk:
+    if: inputs.mode == 'chunk'
+    needs: prep
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       max-parallel: 20
-      matrix:
-        part: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+      matrix: ${{ fromJSON(needs.prep.outputs.matrix) }}
     steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender system libraries
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libx11-6 libxext6 libxi6 libxrandr2 libxcursor1 libxinerama1 libxxf86vm1 libxfixes3 libxrender1 libsm6 libice6 libxcb1
       - name: Install Blender
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb libgl1-mesa-dri libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon-x11-0 libsm6
-          F=blender-4.5.17-linux-x64.tar.xz
-          ok=
-          for U in \
-            https://mirrors.dotsrc.org/blender/blender-release/Blender4.5 \
-            https://mirror.clarkson.edu/blender/release/Blender4.5 \
-            https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5 \
-            https://plug-mirror.rcac.purdue.edu/blender/release/Blender4.5 \
-            https://download.blender.org/release/Blender4.5
-          do
-            echo "Trying $U"
-            if curl -fL --connect-timeout 20 --max-time 600 --retry 2 -o $F "$U/$F" && xz -t $F; then ok=1; break; fi
+          for mirror in https://download.blender.org/release/Blender4.5 https://mirrors.tuna.tsinghua.edu.cn/blender/release/Blender4.5 https://mirrors.hust.edu.cn/blender/release/Blender4.5; do
+            curl -fL -o blender.tar.xz "$mirror/blender-4.5.17-linux-x64.tar.xz" && break
           done
-          [ -n "$ok" ] || { echo "All mirrors failed"; exit 1; }
-          mkdir blender
-          tar -xf $F -C blender --strip-components=1
-
+          mkdir -p blender
+          tar -xJf blender.tar.xz -C blender --strip-components=1
       - name: Get scene
-        run: curl -fLO --retry 10 --retry-delay 20 --retry-all-errors https://github.com/${{ github.repository }}/releases/download/files/scene.blend
-
-      - name: Render
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          N=${{ inputs.frames }}
-          PER=$(( (N + 19) / 20 ))
-          S=$(( ${{ matrix.part }} * PER + 1 ))
-          E=$(( S + PER - 1 ))
-          if [ $E -gt $N ]; then E=$N; fi
-          mkdir out
-          if [ $S -gt $N ]; then exit 0; fi
-          xvfb-run -a -s "-screen 0 1920x1920x24" ./blender/blender -b scene.blend -noaudio -o "$PWD/out/frame_####" -F PNG -s $S -e $E -a
-
-      - uses: actions/upload-artifact@v4
-        if: always()
+          gh release download v25 --repo lesliejusto123/useless-hero-render --pattern scene_fixed_v25.blend --output scene_fixed_v25.blend
+          sha256sum scene_fixed_v25.blend
+      - name: Scene settings readback
+        run: |
+          ./blender/blender -b scene_fixed_v25.blend --python-expr "import bpy; sc=bpy.context.scene; print('READBACK', sc.render.engine, sc.frame_start, sc.frame_end, sc.render.fps, sc.render.resolution_x, sc.render.resolution_y, sc.camera.name if sc.camera else None)" || true
+      - name: Render part
+        env:
+          SAMPLES: ${{ inputs.samples }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+        run: |
+          cat > render_part.py <<'PY'
+          import bpy, os
+          sc = bpy.context.scene
+          sc.cycles.samples = int(os.environ["SAMPLES"])
+          sc.frame_start = int(os.environ["START"])
+          sc.frame_end = int(os.environ["END"])
+          os.makedirs("frames", exist_ok=True)
+          sc.render.filepath = os.path.abspath("frames/frame_")
+          bpy.ops.render.render(animation=True)
+          PY
+          ./blender/blender -b scene_fixed_v25.blend --python render_part.py
+      - name: Upload frames
+        uses: actions/upload-artifact@v4
         with:
-          name: frames-${{ matrix.part }}
-          path: out/
-          if-no-files-found: warn
-
+          name: frames-part-${{ matrix.part }}
+          path: frames/
+          if-no-files-found: error
+          retention-days: 14
   video:
-    needs: render
+    if: inputs.mode == 'chunk' && (inputs.ranges == '' || inputs.ranges == '1-3240')
+    needs: chunk
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - name: Download all chunk artifacts
+        uses: actions/download-artifact@v4
         with:
-          pattern: frames-*
-          path: frames
+          pattern: frames-part-*
+          path: all-parts
           merge-multiple: true
-
-      - name: Make MP4
+      - name: Encode video
+        env:
+          START: ${{ inputs.start_frame }}
+          FRAMES: ${{ inputs.frames }}
         run: |
-          COUNT=$(find frames -name 'frame_*.png' | wc -l)
-          if [ "$COUNT" -ne "${{ inputs.frames }}" ]; then
-            echo "Expected ${{ inputs.frames }} frames, got $COUNT"
-            exit 1
-          fi
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-          ffmpeg -framerate 24 -start_number 1 -i frames/frame_%04d.png -c:v libx264 -crf 18 -pix_fmt yuv420p video.mp4
-
-      - uses: actions/upload-artifact@v4
+          mkdir -p frames-flat
+          find all-parts -name 'frame_*.png' -exec cp {} frames-flat/ \;
+          ls frames-flat | head
+          ls frames-flat | wc -l
+          ffmpeg -y -framerate 24 -start_number "$START" -i frames-flat/frame_%04d.png -frames:v "$FRAMES" -c:v libx264 -pix_fmt yuv420p -crf 18 video.mp4
+      - name: Upload video
+        uses: actions/upload-artifact@v4
         with:
           name: video
           path: video.mp4
+          if-no-files-found: error
+          retention-days: 30
